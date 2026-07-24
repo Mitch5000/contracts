@@ -1,8 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
-    Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Bytes,
+    BytesN, Env, Vec,
 };
 
 /// Storage keys.
@@ -159,16 +159,21 @@ impl StealthSplitterContract {
         }
 
         // Compute deterministic split_id as SHA-256 hash of (beneficiaries, asset, salt).
-        let mut hash_input = soroban_sdk::vec![&env];
+        let mut hash_input = Bytes::new(&env);
         for b in beneficiaries.iter() {
-            hash_input.push_back(b.meta_address.clone());
-            hash_input.push_back(b.weight.into_val(&env));
+            hash_input.append(&b.meta_address);
+            hash_input.extend_from_slice(&b.weight.to_be_bytes());
         }
-        hash_input.push_back(asset.clone().into_val(&env));
-        hash_input.push_back(salt.clone());
+        // Encode asset address as bytes via its strkey representation
+        let asset_str = asset.to_string();
+        let asset_len = asset_str.len() as usize;
+        let mut asset_buf = [0u8; 64];
+        asset_str.copy_into_slice(&mut asset_buf[..asset_len]);
+        hash_input.append(&Bytes::from_slice(&env, &asset_buf[..asset_len]));
+        hash_input.append(&salt);
 
-        let hash_bytes = env.crypto().sha256(&hash_input.into_val(&env));
-        let split_id: BytesN<32> = BytesN::from_array(&env, hash_bytes.as_ref());
+        let hash_bytes = env.crypto().sha256(&hash_input);
+        let split_id: BytesN<32> = BytesN::from_array(&env, &hash_bytes.to_array());
 
         // Store the split definition (immutable).
         let definition = SplitDefinition {
@@ -188,7 +193,7 @@ impl StealthSplitterContract {
 
         // Emit event.
         env.events().publish(
-            (Symbol::short("create"), split_id.clone()),
+            (symbol_short!("create"), split_id.clone()),
             beneficiaries.len(),
         );
 
@@ -285,7 +290,7 @@ impl StealthSplitterContract {
             // Emit announcement.
             let ephemeral_key = ephemeral_pub_keys.get(i).unwrap();
             let metadata = metadatas.get(i).unwrap();
-            announcer_client::announce(&env, &announcer, scheme_id, stealth_addr, ephemeral_key, metadata);
+            announcer_client::announce(&env, &announcer, scheme_id, &stealth_addr, &ephemeral_key, &metadata);
         }
 
         // Update total funded amount.
@@ -301,7 +306,7 @@ impl StealthSplitterContract {
 
         // Emit event.
         env.events().publish(
-            (Symbol::short("fund"), split_id),
+            (symbol_short!("fund"), split_id),
             amount,
         );
 

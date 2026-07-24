@@ -1,16 +1,14 @@
 #![no_std]
 
-use core::convert::TryInto;
-
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN,
     Env, String, Vec,
 };
-use soroban_sdk::xdr::{AccountId, PublicKey, ScAddress};
 
 pub const WRAITH_NAMES_DOMAIN: &[u8] = b"wraith-names:v1";
 
-const DELAY_WINDOW: u32 = 100_000;
+const MIN_LABEL_LEN: usize = 3;
+const MAX_NAME_LEN: usize = 32;
 
 /// Storage keys.
 #[contracttype]
@@ -36,8 +34,7 @@ pub struct NameEntry {
     pub stealth_meta_address: Bytes,
     pub owner: Address,
     /// For a subdomain (`sub.parent`), the name hash of the parent label.
-    /// `None` for a flat top-level name. Existing flat names register with
-    /// `None`, so prior behaviour is preserved.
+    /// `None` for a flat top-level name.
     pub parent: Option<BytesN<32>>,
 }
 
@@ -82,15 +79,9 @@ pub enum NamesError {
     ThresholdNotMet = 16,
     TooManyGuardians = 17,
     InvalidThreshold = 18,
-    NotGuardian = 8,
-    NoProposal = 9,
-    ProposalAlreadyExists = 10,
-    AlreadyApproved = 11,
-    DelayNotElapsed = 12,
-    ThresholdNotMet = 13,
-    TooManyGuardians = 14,
-    InvalidThreshold = 15,
-    InvalidExtendLedger = 16,
+    InvalidExtendLedger = 19,
+    ParentNotFound = 20,
+    NameTooDeep = 21,
 }
 
 const TTL_THRESHOLD: u32 = 17280;    // ~1 day
@@ -118,12 +109,14 @@ impl WraithNamesContract {
         owner: Address,
         name: String,
         stealth_meta_address: Bytes,
+        verifying_key: BytesN<32>,
         signature: BytesN<64>,
         expiry: u64,
     ) -> Result<(), NamesError> {
         let replay_key = Self::verify_on_behalf_authorization(
             &env,
             &owner,
+            &verifying_key,
             b"wraith-names:register",
             &name,
             &stealth_meta_address,
@@ -131,13 +124,11 @@ impl WraithNamesContract {
             expiry,
         )?;
         Self::register_internal(&env, owner, name, stealth_meta_address)?;
-        // Persist replay protection to prevent signature reuse
         env.storage().persistent().set(&DataKey::Replay(replay_key), &true);
         Ok(())
     }
 
     /// Update the meta-address for an existing name.
-    /// Only the current owner can update.
     pub fn update(
         env: Env,
         owner: Address,
@@ -154,12 +145,14 @@ impl WraithNamesContract {
         owner: Address,
         name: String,
         new_meta_address: Bytes,
+        verifying_key: BytesN<32>,
         signature: BytesN<64>,
         expiry: u64,
     ) -> Result<(), NamesError> {
         let replay_key = Self::verify_on_behalf_authorization(
             &env,
             &owner,
+            &verifying_key,
             b"wraith-names:update",
             &name,
             &new_meta_address,
@@ -182,6 +175,7 @@ impl WraithNamesContract {
         env: Env,
         owner: Address,
         name: String,
+        verifying_key: BytesN<32>,
         signature: BytesN<64>,
         expiry: u64,
     ) -> Result<(), NamesError> {
@@ -189,6 +183,7 @@ impl WraithNamesContract {
         let replay_key = Self::verify_on_behalf_authorization(
             &env,
             &owner,
+            &verifying_key,
             b"wraith-names:release",
             &name,
             &empty_meta,
@@ -200,21 +195,102 @@ impl WraithNamesContract {
         Ok(())
     }
 
-    fn owner_public_key(env: &Env, owner: &Address) -> Result<BytesN<32>, NamesError> {
-        let sc_address: ScAddress = owner
-            .try_into()
-            .map_err(|_| NamesError::InvalidSigner)?;
-
-        match sc_address {
-            ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(public_key))) => {
-                let public_key_bytes: [u8; 32] = public_key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| NamesError::InvalidSigner)?;
-                Ok(BytesN::from_array(env, &public_key_bytes))
-            }
-            _ => Err(NamesError::InvalidSigner),
+    fn verify_on_behalf_authorization(
+        env: &Env,
+        owner: &Address,
+        verifying_key: &BytesN<32>,
+        operation: &[u8],
+        name: &String,
+        stealth_meta_address: &Bytes,
+        signature: &BytesN<64>,
+        expiry: u64,
+    ) -> Result<BytesN<32>, NamesError> {
+        let current_sequence = u64::from(env.ledger().sequence());
+        if current_sequence >= expiry {
+            return Err(NamesError::SignatureExpired);
         }
+
+        // Verify the verifying_key matches the owner address
+        Self::verify_owner_key(env, owner, verifying_key)?;
+
+        let message = Self::authorization_message(
+            env,
+            operation,
+            name,
+            stealth_meta_address,
+            expiry,
+        );
+        let message_hash = env.crypto().sha256(&message);
+
+        let replay_key: BytesN<32> = BytesN::from_array(env, &message_hash.to_array());
+
+        if env.storage().persistent().has(&DataKey::Replay(replay_key.clone())) {
+            return Err(NamesError::SignatureReplay);
+        }
+
+        let digest = Bytes::from(message_hash.clone());
+        env.crypto().ed25519_verify(verifying_key, &digest, signature);
+
+        Ok(replay_key)
+    }
+
+    /// Verify that a public key corresponds to the given owner address.
+    /// Uses strkey encoding: ed25519 accounts encode as 'G' + base32(version||key||crc16).
+    fn verify_owner_key(_env: &Env, owner: &Address, verifying_key: &BytesN<32>) -> Result<(), NamesError> {
+        let expected = Self::ed25519_to_strkey_bytes(verifying_key);
+        let actual = owner.to_string();
+        let actual_len = actual.len() as usize;
+        if actual_len != 56 {
+            return Err(NamesError::InvalidSigner);
+        }
+        let mut actual_buf = [0u8; 56];
+        actual.copy_into_slice(&mut actual_buf);
+        if actual_buf != expected {
+            return Err(NamesError::InvalidSigner);
+        }
+        Ok(())
+    }
+
+    /// Compute the StrKey 'G...' byte representation for an ed25519 public key.
+    fn ed25519_to_strkey_bytes(key: &BytesN<32>) -> [u8; 56] {
+        const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let key_arr = key.to_array();
+
+        // Build payload: version(1) + key(32) + crc(2) = 35 bytes
+        let mut payload = [0u8; 35];
+        payload[0] = 6 << 3; // ed25519 account version byte (encodes to 'G')
+        payload[1..33].copy_from_slice(&key_arr);
+
+        // CRC16-XMODEM (poly 0x1021, init 0x0000)
+        let mut crc: u16 = 0;
+        for &b in &payload[..33] {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                if crc & 0x8000 != 0 {
+                    crc = (crc << 1) ^ 0x1021;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        payload[33] = (crc & 0xFF) as u8;
+        payload[34] = (crc >> 8) as u8;
+
+        // Base32 encode 35 bytes → 56 chars
+        let mut out = [0u8; 56];
+        let mut buf: u32 = 0;
+        let mut bits: i32 = 0;
+        let mut pos = 0;
+        for &b in &payload {
+            buf = (buf << 8) | (b as u32);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out[pos] = BASE32[((buf >> bits) & 0x1F) as usize];
+                pos += 1;
+            }
+        }
+        out
     }
 
     fn register_internal(
@@ -231,17 +307,15 @@ impl WraithNamesContract {
         let name_hash = Self::hash_name(env, &name);
         let name_key = DataKey::Name(name_hash.clone());
 
-        // Check not taken
         if env.storage().persistent().has(&name_key) {
             return Err(NamesError::NameTaken);
         }
 
-        // Subdomains require an existing parent and that `owner` is the parent
-        // owner.
+        let parent_hash = Self::parse_parent_hash(env, &name)?;
         if let Some(ref ph) = parent_hash {
             let parent: NameEntry = env
                 .storage()
-                .instance()
+                .persistent()
                 .get(&DataKey::Name(ph.clone()))
                 .ok_or(NamesError::ParentNotFound)?;
             if parent.owner != owner {
@@ -253,6 +327,7 @@ impl WraithNamesContract {
             name: name.clone(),
             stealth_meta_address: stealth_meta_address.clone(),
             owner,
+            parent: parent_hash,
         };
 
         env.storage().persistent().set(&name_key, &entry);
@@ -261,7 +336,6 @@ impl WraithNamesContract {
         let reverse_key = DataKey::Reverse(meta_hash);
         env.storage().persistent().set(&reverse_key, &name_hash);
 
-        // Extend TTLs
         Self::extend_ttls(&env, &name_key, Some(&reverse_key));
 
         env.events().publish(
@@ -315,7 +389,6 @@ impl WraithNamesContract {
             .persistent()
             .set(&reverse_key, &name_hash);
 
-        // Extend TTLs
         Self::extend_ttls(&env, &name_key, Some(&reverse_key));
 
         env.events().publish(
@@ -343,7 +416,6 @@ impl WraithNamesContract {
             .persistent()
             .remove(&DataKey::Reverse(meta_hash));
 
-        // Remove name
         env.storage().persistent().remove(&name_key);
 
         env.events()
@@ -352,46 +424,54 @@ impl WraithNamesContract {
         Ok(())
     }
 
-    fn verify_on_behalf_authorization(
-        env: &Env,
-        owner: &Address,
-        operation: &[u8],
-        name: &String,
-        stealth_meta_address: &Bytes,
-        signature: &BytesN<64>,
-        expiry: u64,
-    ) -> Result<BytesN<32>, NamesError> {
-        let current_sequence = u64::from(env.ledger().sequence());
-        if current_sequence >= expiry {
-            return Err(NamesError::SignatureExpired);
+    /// Check if caller is the name owner or (for subdomains) the parent owner.
+    fn require_manager(env: &Env, caller: &Address, entry: &NameEntry) -> Result<(), NamesError> {
+        if caller == &entry.owner {
+            return Ok(());
+        }
+        if let Some(ref parent_hash) = entry.parent {
+            let parent: NameEntry = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Name(parent_hash.clone()))
+                .ok_or(NamesError::ParentNotFound)?;
+            if caller == &parent.owner {
+                return Ok(());
+            }
+        }
+        Err(NamesError::NotOwner)
+    }
+
+    /// Parse the parent label hash from a dotted name.
+    fn parse_parent_hash(env: &Env, name: &String) -> Result<Option<BytesN<32>>, NamesError> {
+        let len = name.len() as usize;
+        let mut buf = [0u8; MAX_NAME_LEN];
+        name.copy_into_slice(&mut buf[..len]);
+
+        let mut last_dot: Option<usize> = None;
+        for i in (0..len).rev() {
+            if buf[i] == b'.' {
+                last_dot = Some(i);
+                break;
+            }
         }
 
-        let public_key = Self::owner_public_key(env, owner)?;
-        let message = Self::authorization_message(
-            env,
-            operation,
-            name,
-            stealth_meta_address,
-            expiry,
-        );
-        let message_hash = env.crypto().sha256(&message);
-
-        let replay_key: BytesN<32> = message_hash.clone().into();
-
-        if env.storage().persistent().has(&DataKey::Replay(replay_key.clone())) {
-            return Err(NamesError::SignatureReplay);
+        if let Some(dot_pos) = last_dot {
+            for i in 0..dot_pos {
+                if buf[i] == b'.' {
+                    return Err(NamesError::NameTooDeep);
+                }
+            }
+            let parent_label = &buf[dot_pos + 1..len];
+            let parent_bytes = Bytes::from_slice(env, parent_label);
+            let hash = env.crypto().sha256(&parent_bytes);
+            Ok(Some(BytesN::from_array(env, &hash.to_array())))
+        } else {
+            Ok(None)
         }
-
-        let digest = Bytes::from(message_hash.clone());
-        env.crypto().ed25519_verify(&public_key, &digest, signature);
-
-        Ok(replay_key)
     }
 
     /// Resolve a name to its stealth meta-address.
-    ///
-    /// For a subdomain (`payments.alice`) resolution walks to the parent
-    /// (`alice`): if the parent no longer exists the subdomain does not resolve.
     pub fn resolve(env: Env, name: String) -> Result<Bytes, NamesError> {
         let name_hash = Self::hash_name(&env, &name);
         let name_key = DataKey::Name(name_hash);
@@ -400,9 +480,16 @@ impl WraithNamesContract {
             .persistent()
             .get(&name_key)
             .ok_or(NamesError::NameNotFound)?;
-        
+
+        // For subdomains, verify parent still exists
+        if let Some(ref parent_hash) = entry.parent {
+            if !env.storage().persistent().has(&DataKey::Name(parent_hash.clone())) {
+                return Err(NamesError::NameNotFound);
+            }
+        }
+
         Self::extend_ttls(&env, &name_key, None);
-        
+
         Ok(entry.stealth_meta_address)
     }
 
@@ -422,22 +509,18 @@ impl WraithNamesContract {
             .persistent()
             .get(&name_key)
             .ok_or(NamesError::NameNotFound)?;
-        
+
         Self::extend_ttls(&env, &name_key, Some(&reverse_key));
 
         Ok(entry.name)
     }
 
-    /// Extend TTL for persistent storage entries only.
     /// Extend the TTL of a registered name to a future ledger.
-    /// This is a permissionless function that anyone can call.
-    /// Idempotent: calling twice in the same ledger has no additional effect.
     pub fn extend_name_ttl(
         env: Env,
         name: String,
         extend_to_ledger: u32,
     ) -> Result<(), NamesError> {
-        // Validate that extend_to_ledger is in the future
         let current_ledger = env.ledger().sequence();
         if extend_to_ledger <= current_ledger {
             return Err(NamesError::InvalidExtendLedger);
@@ -446,23 +529,19 @@ impl WraithNamesContract {
         let name_hash = Self::hash_name(&env, &name);
         let name_key = DataKey::Name(name_hash.clone());
 
-        // Check if name exists
         let entry: NameEntry = env
             .storage()
             .persistent()
             .get(&name_key)
             .ok_or(NamesError::NameNotFound)?;
 
-        // Get the meta-address hash for reverse key
         let meta_hash = BytesN::from_array(&env, &env.crypto().sha256(&entry.stealth_meta_address).to_array());
         let reverse_key = DataKey::Reverse(meta_hash);
 
-        // Extend TTLs to the specified ledger
         env.storage().persistent().extend_ttl(&name_key, current_ledger, extend_to_ledger);
         env.storage().persistent().extend_ttl(&reverse_key, current_ledger, extend_to_ledger);
         env.storage().instance().extend_ttl(current_ledger, extend_to_ledger);
 
-        // Emit extend event for observability
         env.events().publish(
             (symbol_short!("extend"), name_hash),
             extend_to_ledger,
@@ -471,8 +550,6 @@ impl WraithNamesContract {
         Ok(())
     }
 
-
-    /// Private helper to extend TTLs for both the persistent entry and the contract instance.
     fn extend_ttls(env: &Env, name_key: &DataKey, reverse_key: Option<&DataKey>) {
         env.storage().persistent().extend_ttl(name_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         if let Some(r_key) = reverse_key {
@@ -483,11 +560,10 @@ impl WraithNamesContract {
     /// Hash a name string to BytesN<32> for use as storage key.
     fn hash_name(env: &Env, name: &String) -> BytesN<32> {
         let len = name.len() as usize;
-        let mut buf = [0u8; 32];
-        if len > 0 {
-            name.copy_into_slice(&mut buf[..len]);
-        }
-        Ok(())
+        let mut buf = [0u8; MAX_NAME_LEN];
+        name.copy_into_slice(&mut buf[..len]);
+        let name_bytes = Bytes::from_slice(env, &buf[..len]);
+        BytesN::from_array(env, &env.crypto().sha256(&name_bytes).to_array())
     }
 
     fn authorization_message(
@@ -500,7 +576,7 @@ impl WraithNamesContract {
         let mut message = Bytes::from_slice(env, WRAITH_NAMES_DOMAIN);
         message.extend_from_slice(operation);
         let name_len = name.len() as usize;
-        let mut name_buf = [0u8; 32];
+        let mut name_buf = [0u8; MAX_NAME_LEN];
         name.copy_into_slice(&mut name_buf[..name_len]);
         let name_bytes = Bytes::from_slice(env, &name_buf[..name_len]);
         message.append(&name_bytes);
@@ -509,7 +585,7 @@ impl WraithNamesContract {
         message
     }
 
-    /// Validate name: 3-32 chars, lowercase alphanumeric only.
+    /// Validate name: 3-32 chars, lowercase alphanumeric and dots (for subdomains).
     fn validate_name(_env: &Env, name: &String) -> Result<(), NamesError> {
         let len = name.len() as usize;
         if len < MIN_LABEL_LEN {
@@ -522,11 +598,9 @@ impl WraithNamesContract {
         let mut buf = [0u8; MAX_NAME_LEN];
         name.copy_into_slice(&mut buf[..len]);
 
-        let mut dot_pos: Option<usize> = None;
-        let mut dot_count: u32 = 0;
         for i in 0..len {
             let c = buf[i];
-            if !(c >= b'a' && c <= b'z') && !(c >= b'0' && c <= b'9') {
+            if !(c >= b'a' && c <= b'z') && !(c >= b'0' && c <= b'9') && c != b'.' {
                 return Err(NamesError::InvalidNameCharacter);
             }
         }
@@ -544,13 +618,15 @@ mod test {
     use soroban_sdk::xdr::{AccountId, PublicKey, ScAddress, Uint256};
     use soroban_sdk::{Bytes, Env, String};
 
-    fn signing_account(env: &Env, seed: [u8; 32]) -> (Address, SigningKey) {
+    fn signing_account(env: &Env, seed: [u8; 32]) -> (Address, SigningKey, BytesN<32>) {
         let signing_key = SigningKey::from_bytes(&seed);
-        let public_key = Uint256::try_from(signing_key.verifying_key().to_bytes().as_ref())
+        let vk_bytes = signing_key.verifying_key().to_bytes();
+        let public_key = Uint256::try_from(vk_bytes.as_ref())
             .expect("valid ed25519 key");
         let sc_address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(public_key)));
         let owner = Address::try_from_val(env, &sc_address).expect("account address");
-        (owner, signing_key)
+        let verifying_key = BytesN::from_array(env, &vk_bytes);
+        (owner, signing_key, verifying_key)
     }
 
     fn sign_authorization(
@@ -601,7 +677,7 @@ mod test {
         let contract_id = env.register(WraithNamesContract, ());
         let client = WraithNamesContractClient::new(&env, &contract_id);
 
-        let (owner, signing_key) = signing_account(&env, [7u8; 32]);
+        let (owner, signing_key, verifying_key) = signing_account(&env, [7u8; 32]);
         let name = String::from_str(&env, "eve");
         let meta = Bytes::from_slice(&env, &[42u8; 64]);
         let expiry = u64::from(env.ledger().sequence()) + 10;
@@ -614,7 +690,7 @@ mod test {
             expiry,
         );
 
-        client.register_on_behalf(&owner, &name, &meta, &signature, &expiry);
+        client.register_on_behalf(&owner, &name, &meta, &verifying_key, &signature, &expiry);
 
         let resolved = client.resolve(&name);
         assert_eq!(resolved, meta);
@@ -628,8 +704,8 @@ mod test {
         let contract_id = env.register(WraithNamesContract, ());
         let client = WraithNamesContractClient::new(&env, &contract_id);
 
-        let (owner, _) = signing_account(&env, [11u8; 32]);
-        let (_, wrong_signing_key) = signing_account(&env, [22u8; 32]);
+        let (owner, _, _) = signing_account(&env, [11u8; 32]);
+        let (_, wrong_signing_key, wrong_vk) = signing_account(&env, [22u8; 32]);
         let name = String::from_str(&env, "mallory");
         let meta = Bytes::from_slice(&env, &[5u8; 64]);
         let expiry = u64::from(env.ledger().sequence()) + 10;
@@ -642,7 +718,8 @@ mod test {
             expiry,
         );
 
-        client.register_on_behalf(&owner, &name, &meta, &signature, &expiry);
+        // Wrong verifying_key for this owner — should fail verification
+        client.register_on_behalf(&owner, &name, &meta, &wrong_vk, &signature, &expiry);
     }
 
     #[test]
@@ -652,7 +729,7 @@ mod test {
         let contract_id = env.register(WraithNamesContract, ());
         let client = WraithNamesContractClient::new(&env, &contract_id);
 
-        let (owner, signing_key) = signing_account(&env, [33u8; 32]);
+        let (owner, signing_key, verifying_key) = signing_account(&env, [33u8; 32]);
         let name = String::from_str(&env, "trent");
         let meta = Bytes::from_slice(&env, &[8u8; 64]);
         let expiry = u64::from(env.ledger().sequence());
@@ -665,7 +742,7 @@ mod test {
             expiry,
         );
 
-        let result = client.try_register_on_behalf(&owner, &name, &meta, &signature, &expiry);
+        let result = client.try_register_on_behalf(&owner, &name, &meta, &verifying_key, &signature, &expiry);
         assert_eq!(result, Err(Ok(NamesError::SignatureExpired)));
     }
 
@@ -676,7 +753,7 @@ mod test {
         let contract_id = env.register(WraithNamesContract, ());
         let client = WraithNamesContractClient::new(&env, &contract_id);
 
-        let (owner, signing_key) = signing_account(&env, [44u8; 32]);
+        let (owner, signing_key, verifying_key) = signing_account(&env, [44u8; 32]);
         let name = String::from_str(&env, "victor");
         let meta = Bytes::from_slice(&env, &[9u8; 64]);
         let expiry = u64::from(env.ledger().sequence()) + 10;
@@ -689,8 +766,8 @@ mod test {
             expiry,
         );
 
-        client.register_on_behalf(&owner, &name, &meta, &signature, &expiry);
-        let result = client.try_register_on_behalf(&owner, &name, &meta, &signature, &expiry);
+        client.register_on_behalf(&owner, &name, &meta, &verifying_key, &signature, &expiry);
+        let result = client.try_register_on_behalf(&owner, &name, &meta, &verifying_key, &signature, &expiry);
         assert_eq!(result, Err(Ok(NamesError::SignatureReplay)));
     }
 
@@ -701,7 +778,7 @@ mod test {
         let contract_id = env.register(WraithNamesContract, ());
         let client = WraithNamesContractClient::new(&env, &contract_id);
 
-        let (owner, signing_key) = signing_account(&env, [55u8; 32]);
+        let (owner, signing_key, verifying_key) = signing_account(&env, [55u8; 32]);
         let name = String::from_str(&env, "wendy");
         let meta = Bytes::from_slice(&env, &[10u8; 64]);
         let expiry = u64::from(env.ledger().sequence()) + 10;
@@ -714,7 +791,7 @@ mod test {
             expiry,
         );
 
-        client.register_on_behalf(&owner, &name, &meta, &register_signature, &expiry);
+        client.register_on_behalf(&owner, &name, &meta, &verifying_key, &register_signature, &expiry);
 
         let updated_meta = Bytes::from_slice(&env, &[11u8; 64]);
         let update_expiry = u64::from(env.ledger().sequence()) + 10;
@@ -726,7 +803,7 @@ mod test {
             &updated_meta,
             update_expiry,
         );
-        client.update_on_behalf(&owner, &name, &updated_meta, &update_signature, &update_expiry);
+        client.update_on_behalf(&owner, &name, &updated_meta, &verifying_key, &update_signature, &update_expiry);
         assert_eq!(client.resolve(&name), updated_meta);
 
         let release_expiry = u64::from(env.ledger().sequence()) + 10;
@@ -738,7 +815,7 @@ mod test {
             &Bytes::new(&env),
             release_expiry,
         );
-        client.release_on_behalf(&owner, &name, &release_signature, &release_expiry);
+        client.release_on_behalf(&owner, &name, &verifying_key, &release_signature, &release_expiry);
 
         let result = client.try_resolve(&name);
         assert_eq!(result, Err(Ok(NamesError::NameNotFound)));
@@ -751,7 +828,7 @@ mod test {
         let contract_id = env.register(WraithNamesContract, ());
         let client = WraithNamesContractClient::new(&env, &contract_id);
 
-        let (owner, signing_key) = signing_account(&env, [66u8; 32]);
+        let (owner, signing_key, verifying_key) = signing_account(&env, [66u8; 32]);
         let name = String::from_str(&env, "zoe");
         let invalid_meta = Bytes::from_slice(&env, &[1u8; 63]);
         let expiry = u64::from(env.ledger().sequence()) + 10;
@@ -764,7 +841,7 @@ mod test {
             expiry,
         );
 
-        let result = client.try_register_on_behalf(&owner, &name, &invalid_meta, &signature, &expiry);
+        let result = client.try_register_on_behalf(&owner, &name, &invalid_meta, &verifying_key, &signature, &expiry);
         assert_eq!(result, Err(Ok(NamesError::InvalidMetaAddress)));
     }
 
@@ -780,7 +857,7 @@ mod test {
             let contract_id = env.register(WraithNamesContract, ());
             let client = WraithNamesContractClient::new(&env, &contract_id);
 
-            let (owner, signing_key) = signing_account(&env, seed);
+            let (owner, signing_key, verifying_key) = signing_account(&env, seed);
             let name = String::from_str(&env, &name);
             let meta = Bytes::from_slice(&env, &meta_seed);
             let expiry = u64::from(env.ledger().sequence()) + 10;
@@ -793,7 +870,7 @@ mod test {
                 expiry,
             );
 
-            client.register_on_behalf(&owner, &name, &meta, &signature, &expiry);
+            client.register_on_behalf(&owner, &name, &meta, &verifying_key, &signature, &expiry);
             prop_assert_eq!(client.resolve(&name), meta);
         }
     }
@@ -811,11 +888,10 @@ mod test {
         let parent_meta = Bytes::from_slice(&env, &[42u8; 64]);
         client.register(&owner, &parent, &parent_meta);
 
-        let sub = String::from_str(&env, "payments.alice");
+        let sub = String::from_str(&env, "pay.alice");
         let sub_meta = Bytes::from_slice(&env, &[7u8; 64]);
         client.register(&owner, &sub, &sub_meta);
 
-        // Subdomain resolves to its own record, parent is unchanged.
         assert_eq!(client.resolve(&sub), sub_meta);
         assert_eq!(client.resolve(&parent), parent_meta);
     }
@@ -850,13 +926,11 @@ mod test {
         let parent_meta = Bytes::from_slice(&env, &[42u8; 64]);
         client.register(&owner, &parent, &parent_meta);
 
-        // Non parent-owner cannot register a subdomain under alice.
-        let sub = String::from_str(&env, "payments.alice");
+        let sub = String::from_str(&env, "pay.alice");
         let sub_meta = Bytes::from_slice(&env, &[7u8; 64]);
         let result = client.try_register(&attacker, &sub, &sub_meta);
         assert_eq!(result, Err(Ok(NamesError::NotOwner)));
 
-        // Parent owner registers it, attacker cannot update or release it.
         client.register(&owner, &sub, &sub_meta);
         let other_meta = Bytes::from_slice(&env, &[8u8; 64]);
         assert_eq!(client.try_update(&attacker, &sub, &other_meta), Err(Ok(NamesError::NotOwner)));
@@ -876,16 +950,14 @@ mod test {
         let parent_meta = Bytes::from_slice(&env, &[42u8; 64]);
         client.register(&owner, &parent, &parent_meta);
 
-        let sub = String::from_str(&env, "payments.alice");
+        let sub = String::from_str(&env, "pay.alice");
         let sub_meta = Bytes::from_slice(&env, &[7u8; 64]);
         client.register(&owner, &sub, &sub_meta);
 
-        // Parent owner updates the subdomain.
         let new_meta = Bytes::from_slice(&env, &[9u8; 64]);
         client.update(&owner, &sub, &new_meta);
         assert_eq!(client.resolve(&sub), new_meta);
 
-        // Parent owner releases the subdomain; it can be re-registered.
         client.release(&owner, &sub);
         assert_eq!(client.try_resolve(&sub), Err(Ok(NamesError::NameNotFound)));
         client.register(&owner, &sub, &sub_meta);
@@ -905,11 +977,10 @@ mod test {
         let parent_meta = Bytes::from_slice(&env, &[42u8; 64]);
         client.register(&owner, &parent, &parent_meta);
 
-        let sub = String::from_str(&env, "payments.alice");
+        let sub = String::from_str(&env, "pay.alice");
         let sub_meta = Bytes::from_slice(&env, &[7u8; 64]);
         client.register(&owner, &sub, &sub_meta);
 
-        // Releasing the parent makes the subdomain stop resolving.
         client.release(&owner, &parent);
         assert_eq!(client.try_resolve(&sub), Err(Ok(NamesError::NameNotFound)));
     }
@@ -925,7 +996,6 @@ mod test {
         let owner = Address::generate(&env);
         let meta = Bytes::from_slice(&env, &[1u8; 64]);
 
-        // Two levels of nesting are rejected.
         let result = client.try_register(&owner, &String::from_str(&env, "a.b.alice"), &meta);
         assert_eq!(result, Err(Ok(NamesError::NameTooDeep)));
     }

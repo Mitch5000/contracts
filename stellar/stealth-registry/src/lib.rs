@@ -1,7 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env,
+    IntoVal,
 };
 use wraith_metrics::{contract_ids, dimension_names, emit_metric, metric_names};
 
@@ -44,7 +45,7 @@ impl StealthRegistryContract {
         registrant: Address,
         scheme_id: u32,
         stealth_meta_address: Bytes,
-    Result<(), RegistryError> {
+    ) -> Result<(), RegistryError> {
         // Require authorisation from the registrant.
         registrant.require_auth();
 
