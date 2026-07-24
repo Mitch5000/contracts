@@ -1000,3 +1000,4 @@ mod test {
         assert_eq!(result, Err(Ok(NamesError::NameTooDeep)));
     }
 }
+ 

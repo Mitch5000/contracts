@@ -125,4 +125,4 @@ impl StealthBatchSender {
     pub fn max_batch_size(_env: Env) -> u32 {
         MAX_BATCH_SIZE
     }
-}
+} 

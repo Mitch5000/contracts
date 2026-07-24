@@ -872,3 +872,4 @@ mod test {
     // - For N=25: ~25x reduction in transaction count
     // - Resource cost: ~2-3 KB storage per split definition (retained)
 }
+ 
